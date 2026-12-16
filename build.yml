@@ -27,11 +27,20 @@ jobs:
           unzip -q /tmp/cmdline.zip -d "$SDK_DIR/cmdline-tools"
           mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
           rm -f /tmp/cmdline.zip
-          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          SDKM="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
-          ( yes || true ) | "$SDKM" --sdk_root="$SDK_DIR" --licenses > /dev/null
-          "$SDKM" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+          {
+            echo "ANDROID_HOME=$SDK_DIR"
+            echo "ANDROID_SDK_ROOT=$SDK_DIR"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "$SDK_DIR/cmdline-tools/latest/bin"
+            echo "$SDK_DIR/platform-tools"
+          } >> "$GITHUB_PATH"
+
+          export PATH="$SDK_DIR/cmdline-tools/latest/bin:$SDK_DIR/platform-tools:$PATH"
+          ( yes || true ) | sdkmanager --sdk_root="$SDK_DIR" --licenses > /dev/null
+          sdkmanager --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Write project files
         run: |
@@ -40,6 +49,7 @@ jobs:
           rm -rf "$P"
           mkdir -p "$P/app/src/main/java/com/gleb/droptagfinder"
           echo "sdk.dir=$ANDROID_HOME" > "$P/local.properties"
+
           cat > "$P/settings.gradle" <<'DROPTAG_EOF'
           pluginManagement {
               repositories {
@@ -60,16 +70,21 @@ jobs:
           rootProject.name = 'DropTagFinder'
           include ':app'
           DROPTAG_EOF
+
           cat > "$P/build.gradle" <<'DROPTAG_EOF'
           plugins {
               id 'com.android.application' version '8.2.2' apply false
           }
           DROPTAG_EOF
+
           cat > "$P/gradle.properties" <<'DROPTAG_EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
+          org.gradle.caching=true
+          org.gradle.parallel=true
           android.useAndroidX=true
           android.nonTransitiveRClass=true
           DROPTAG_EOF
+
           cat > "$P/app/build.gradle" <<'DROPTAG_EOF'
           plugins {
               id 'com.android.application'
@@ -78,6 +93,7 @@ jobs:
           android {
               namespace 'com.gleb.droptagfinder'
               compileSdk 34
+              buildToolsVersion '34.0.0'
 
               defaultConfig {
                   applicationId 'com.gleb.droptagfinder'
@@ -87,6 +103,12 @@ jobs:
                   versionName '1.0'
               }
 
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
@@ -94,6 +116,7 @@ jobs:
               }
           }
           DROPTAG_EOF
+
           cat > "$P/app/src/main/AndroidManifest.xml" <<'DROPTAG_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -123,6 +146,7 @@ jobs:
               </application>
           </manifest>
           DROPTAG_EOF
+
           cat > "$P/app/src/main/java/com/gleb/droptagfinder/MainActivity.java" <<'DROPTAG_EOF'
           package com.gleb.droptagfinder;
 
@@ -161,16 +185,9 @@ jobs:
           import java.util.List;
           import java.util.Locale;
 
-          /**
-           * Локальный радар и "пищалка" для брелка Hoco E91 (в эфире он виден как DROPTAG).
-           * Работает только по обычному Bluetooth LE, без Apple ID и без сети Find My:
-           * показывает силу сигнала (горячо / холодно) и по кнопке подключается к брелку,
-           * после чего он пищит. Определить местоположение на карте это приложение не может.
-           */
           @SuppressLint("MissingPermission")
           public class MainActivity extends Activity {
 
-              // Данные брелка из nRF Connect.
               private static final String TARGET_MAC = "4C:E1:00:75:04:13";
               private static final String TARGET_NAME = "DROPTAG";
 
@@ -285,8 +302,6 @@ jobs:
                   askPermissions();
               }
 
-              // ---------- разрешения ----------
-
               private List<String> requiredPermissions() {
                   List<String> perms = new ArrayList<>();
                   perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
@@ -317,288 +332,4 @@ jobs:
                   if (missing.isEmpty()) {
                       statusText.setText("Разрешения выданы");
                   } else {
-                      requestPermissions(missing.toArray(new String[0]), REQUEST_PERMISSIONS);
-                  }
-              }
-
-              @Override
-              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-                  if (requestCode == REQUEST_PERMISSIONS) {
-                      if (hasPermissions()) {
-                          statusText.setText("Разрешения выданы");
-                      } else {
-                          statusText.setText("Не все разрешения выданы - нажми кнопку внизу");
-                      }
-                  }
-              }
-
-              private boolean isLocationOff() {
-                  LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-                  if (lm == null) {
-                      return false;
-                  }
-                  boolean gps = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
-                  boolean network = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
-                  return !gps && !network;
-              }
-
-              // ---------- радар ----------
-
-              private void toggleScan() {
-                  if (!hasPermissions()) {
-                      askPermissions();
-                      statusText.setText("Выдай разрешения Bluetooth и геолокации");
-                      return;
-                  }
-                  if (adapter == null || !adapter.isEnabled()) {
-                      statusText.setText("Включи Bluetooth на телефоне");
-                      return;
-                  }
-                  BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
-                  if (scanner == null) {
-                      statusText.setText("BLE-сканер недоступен");
-                      return;
-                  }
-
-                  if (!scanning) {
-                      ScanSettings settings = new ScanSettings.Builder()
-                              .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                              .build();
-                      scanner.startScan(null, settings, scanCallback);
-                      scanning = true;
-                      hasSmooth = false;
-                      lastSeen = 0;
-                      btnScan.setText("Остановить поиск");
-                      if (isLocationOff()) {
-                          statusText.setText("Включи геолокацию на телефоне, иначе Android не покажет Bluetooth-устройства");
-                      } else {
-                          statusText.setText("Сканирую эфир вокруг...");
-                      }
-                      handler.removeCallbacks(staleChecker);
-                      handler.postDelayed(staleChecker, 1000);
-                  } else {
-                      scanner.stopScan(scanCallback);
-                      scanning = false;
-                      handler.removeCallbacks(staleChecker);
-                      btnScan.setText("1. Начать поиск маячка");
-                      statusText.setText("Поиск остановлен");
-                  }
-              }
-
-              private final ScanCallback scanCallback = new ScanCallback() {
-                  @Override
-                  public void onScanResult(int callbackType, ScanResult result) {
-                      BluetoothDevice device = result.getDevice();
-                      if (device == null) {
-                          return;
-                      }
-                      ScanRecord record = result.getScanRecord();
-                      String name = "";
-                      if (record != null && record.getDeviceName() != null) {
-                          name = record.getDeviceName();
-                      } else if (device.getName() != null) {
-                          name = device.getName();
-                      }
-                      boolean byMac = TARGET_MAC.equalsIgnoreCase(device.getAddress());
-                      boolean byName = name.toUpperCase(Locale.ROOT).contains(TARGET_NAME);
-                      if (!byMac && !byName) {
-                          return;
-                      }
-
-                      foundDevice = device;
-                      lastSeen = SystemClock.elapsedRealtime();
-                      showSignal(result.getRssi(), name, device.getAddress());
-                  }
-
-                  @Override
-                  public void onScanFailed(int errorCode) {
-                      statusText.setText("Ошибка сканирования (код " + errorCode + ")");
-                  }
-              };
-
-              private void showSignal(int rssi, String name, String address) {
-                  if (!hasSmooth) {
-                      smoothRssi = rssi;
-                      hasSmooth = true;
-                  } else {
-                      smoothRssi = smoothRssi * 0.6f + rssi * 0.4f;
-                  }
-                  int shown = Math.round(smoothRssi);
-                  int percent = Math.max(0, Math.min(100, (shown + 100) * 100 / 65));
-
-                  statusText.setText("Найден: " + (name.isEmpty() ? "метка" : name) + " (" + address + ")");
-                  rssiText.setText("RSSI: " + shown + " dBm (" + percent + "%)");
-                  signalBar.setProgress(percent);
-
-                  if (shown >= -55) {
-                      proximityText.setText("ОЧЕНЬ ГОРЯЧО (рядом / в руках)");
-                      proximityText.setTextColor(Color.parseColor("#00E676"));
-                  } else if (shown >= -70) {
-                      proximityText.setText("ТЕПЛО (в комнате)");
-                      proximityText.setTextColor(Color.parseColor("#FFEA00"));
-                  } else if (shown >= -85) {
-                      proximityText.setText("ПРОХЛАДНО (через стену / подальше)");
-                      proximityText.setTextColor(Color.parseColor("#40C4FF"));
-                  } else {
-                      proximityText.setText("ХОЛОДНО (на грани сигнала)");
-                      proximityText.setTextColor(Color.parseColor("#FF5252"));
-                  }
-              }
-
-              private final Runnable staleChecker = new Runnable() {
-                  @Override
-                  public void run() {
-                      if (!scanning) {
-                          return;
-                      }
-                      if (lastSeen != 0 && SystemClock.elapsedRealtime() - lastSeen > SIGNAL_LOST_MS) {
-                          hasSmooth = false;
-                          proximityText.setText("СИГНАЛ ПОТЕРЯН");
-                          proximityText.setTextColor(Color.parseColor("#FF5252"));
-                          rssiText.setText("RSSI: -- dBm (0%)");
-                          signalBar.setProgress(0);
-                      }
-                      handler.postDelayed(this, 1000);
-                  }
-              };
-
-              // ---------- писк ----------
-
-              private void closeGatt(BluetoothGatt gatt) {
-                  try {
-                      gatt.disconnect();
-                  } catch (Exception e) {
-                      // ничего: соединение уже закрыто
-                  }
-                  try {
-                      gatt.close();
-                  } catch (Exception e) {
-                      // ничего: соединение уже закрыто
-                  }
-                  if (activeGatt == gatt) {
-                      activeGatt = null;
-                  }
-              }
-
-              private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
-                  @Override
-                  public void onConnectionStateChange(final BluetoothGatt gatt, final int status, int newState) {
-                      if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                          handler.post(() -> statusText.setText("Подключено - брелок должен пискнуть"));
-                          try {
-                              gatt.discoverServices();
-                          } catch (Exception e) {
-                              // не критично: писк идёт и от самого подключения
-                          }
-                          handler.postDelayed(() -> {
-                              closeGatt(gatt);
-                              statusText.setText("Готово, отключился");
-                          }, HOLD_CONNECTION_MS);
-                      } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                          final boolean failed = status != BluetoothGatt.GATT_SUCCESS;
-                          closeGatt(gatt);
-                          if (failed) {
-                              handler.post(() -> statusText.setText(
-                                      "Не удалось подключиться (код " + status + "). Поднеси ближе и повтори"));
-                          }
-                      }
-                  }
-              };
-
-              private void beepOnce() {
-                  if (!hasPermissions()) {
-                      askPermissions();
-                      statusText.setText("Выдай разрешения Bluetooth");
-                      return;
-                  }
-                  if (adapter == null || !adapter.isEnabled()) {
-                      statusText.setText("Включи Bluetooth на телефоне");
-                      return;
-                  }
-
-                  BluetoothDevice device = foundDevice;
-                  if (device == null) {
-                      if (!BluetoothAdapter.checkBluetoothAddress(TARGET_MAC)) {
-                          statusText.setText("Некорректный MAC-адрес");
-                          return;
-                      }
-                      device = adapter.getRemoteDevice(TARGET_MAC);
-                  }
-
-                  statusText.setText("Подключаюсь к " + device.getAddress() + "...");
-
-                  BluetoothGatt previous = activeGatt;
-                  activeGatt = null;
-                  if (previous != null) {
-                      closeGatt(previous);
-                  }
-
-                  activeGatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
-              }
-
-              private final Runnable loopRunnable = new Runnable() {
-                  @Override
-                  public void run() {
-                      if (!looping) {
-                          return;
-                      }
-                      beepOnce();
-                      handler.postDelayed(this, LOOP_PERIOD_MS);
-                  }
-              };
-
-              private void toggleLoopBeep() {
-                  looping = !looping;
-                  if (looping) {
-                      btnBeepLoop.setText("СТОП (остановить писк)");
-                      handler.removeCallbacks(loopRunnable);
-                      handler.post(loopRunnable);
-                  } else {
-                      btnBeepLoop.setText("3. Пищать серией (старт / стоп)");
-                      handler.removeCallbacks(loopRunnable);
-                      statusText.setText("Серийный писк остановлен");
-                  }
-              }
-
-              // ---------- уборка ----------
-
-              @Override
-              protected void onDestroy() {
-                  super.onDestroy();
-                  looping = false;
-                  handler.removeCallbacks(loopRunnable);
-                  handler.removeCallbacks(staleChecker);
-                  if (scanning && adapter != null) {
-                      try {
-                          BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
-                          if (scanner != null) {
-                              scanner.stopScan(scanCallback);
-                          }
-                      } catch (Exception e) {
-                          // ничего: приложение закрывается
-                      }
-                  }
-                  BluetoothGatt gatt = activeGatt;
-                  if (gatt != null) {
-                      closeGatt(gatt);
-                  }
-              }
-          }
-          DROPTAG_EOF
-
-      - name: Build debug APK
-        run: |
-          set -e
-          curl -fsSL "https://services.gradle.org/distributions/gradle-8.5-bin.zip" -o "$HOME/gradle.zip"
-          unzip -q "$HOME/gradle.zip" -d "$HOME"
-          rm -f "$HOME/gradle.zip"
-          cd "$GITHUB_WORKSPACE/droptag"
-          "$HOME/gradle-8.5/bin/gradle" --no-daemon --stacktrace assembleDebug
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: DropTagFinder-APK
-          path: droptag/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+                      requestPermissions(missing.toArray(new String
